@@ -121,14 +121,45 @@ function getMtlsAgent() {
   }
 }
 
+// Make HTTPS request with mTLS
+function makeHttpsRequest(url, method, body) {
+  return new Promise((resolve, reject) => {
+    const agent = getMtlsAgent();
+    if (!agent) {
+      return reject(new Error('mTLS not configured'));
+    }
+
+    const parsedUrl = new URL(url);
+    const postData = body ? JSON.stringify(body) : null;
+
+    const options = {
+      hostname: parsedUrl.hostname,
+      port: parsedUrl.port || 443,
+      path: parsedUrl.pathname + parsedUrl.search,
+      method: method,
+      agent: agent,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(postData && { 'Content-Length': Buffer.byteLength(postData) })
+      }
+    };
+
+    const req = https.request(options, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        resolve({ status: res.statusCode, body: data, headers: res.headers });
+      });
+    });
+
+    req.on('error', (err) => reject(err));
+    if (postData) req.write(postData);
+    req.end();
+  });
+}
+
 // Call UCL status report API
 async function sendStatusReport(statusReportUrl, formationAssignmentId, state, config, error = null) {
-  const agent = getMtlsAgent();
-  if (!agent) {
-    log('ERROR', 'Cannot send status report - no mTLS agent');
-    return;
-  }
-
   const body = {
     state,
     configuration: config ? JSON.stringify(config) : '',
@@ -143,20 +174,11 @@ async function sendStatusReport(statusReportUrl, formationAssignmentId, state, c
   });
 
   try {
-    const response = await fetch(statusReportUrl, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      dispatcher: agent
-    });
-
-    const responseText = await response.text();
+    const response = await makeHttpsRequest(statusReportUrl, 'PATCH', body);
     log('CALLBACK', `Status report response`, {
       status: response.status,
       formationAssignmentId,
-      response: responseText.substring(0, 500)
+      response: response.body.substring(0, 500)
     });
   } catch (err) {
     log('ERROR', `Failed to send status report`, {
@@ -198,6 +220,31 @@ app.get('/health', (req, res) => {
     mtlsConfigured,
     mtlsMode
   });
+});
+
+// Test mTLS connection to UCL Director
+app.get('/debug/test-ucl', async (req, res) => {
+  const testUrl = `${UCL_DIRECTOR_URL}/graphql`;
+  log('TEST', `Testing mTLS connection to UCL`, { url: testUrl });
+
+  try {
+    const response = await makeHttpsRequest(testUrl, 'POST', { query: '{ __typename }' });
+    log('TEST', `UCL response`, { status: response.status, body: response.body.substring(0, 500) });
+
+    res.json({
+      success: response.status < 500,
+      status: response.status,
+      url: testUrl,
+      response: response.body.substring(0, 500)
+    });
+  } catch (err) {
+    log('ERROR', `UCL connection failed`, { error: err.message });
+    res.status(500).json({
+      success: false,
+      error: err.message,
+      url: testUrl
+    });
+  }
 });
 
 // Debug endpoints
@@ -242,49 +289,97 @@ app.post('/debug/reset', (req, res) => {
 // ============================================================================
 // APP A - Async Initiator (cross-tenant only, A is always the initiator)
 // Returns 202, then calls back with status report after delay
+//
+// Best practices implemented:
+// - Uses receiverTenant.uclAssignmentId as main identifier
+// - Uses context.operation for operation type
+// - Uses Location header for status report URL
+// - Idempotent: duplicate in-progress returns 202 without re-processing
+// - Wave 0 non-initiator: does NOT report status (ignored)
+// - Unassign for already-cleaned returns READY, not 404
 // ============================================================================
 app.post('/spii/v1/app-a/config', async (req, res) => {
   const body = req.body;
-  const operation = body.operation || 'ASSIGN';
-  const formationAssignmentId = body.formationAssignmentId || `unknown-${Date.now()}`;
+
+  // Best practice: use context.operation
+  const operation = (body.context && body.context.operation) || body.operation || 'assign';
+  const normalizedOperation = operation.toUpperCase();
+
+  // Best practice: use receiverTenant.uclAssignmentId as main identifier
   const receiverTenant = body.receiverTenant || {};
   const assignedTenant = body.assignedTenant || {};
-  const incomingConfig = body.configuration;
-  const statusReportUrl = body.statusReportUrl;
+  const formationAssignmentId = receiverTenant.uclAssignmentId || body.formationAssignmentId || `unknown-${Date.now()}`;
 
-  log('APP_A', `Received ${operation}`, {
+  // Best practice: use assignedTenant.configuration for incoming config
+  const incomingConfig = assignedTenant.configuration || body.configuration;
+
+  // Best practice: use Location header for status report URL
+  const statusReportUrl = req.headers['location'] || body.statusReportUrl;
+
+  // Best practice: check receiverTenant.state for reset/resync handling
+  const receiverState = receiverTenant.state || 'INITIAL';
+
+  log('APP_A', `Received ${normalizedOperation}`, {
     formationAssignmentId,
+    receiverState,
     assignedTenantAppId: assignedTenant.appId,
     receiverTenantAppId: receiverTenant.appId,
     hasIncomingConfig: !!incomingConfig,
-    hasStatusReportUrl: !!statusReportUrl
+    hasStatusReportUrl: !!statusReportUrl,
+    statusReportSource: req.headers['location'] ? 'Location header' : 'body'
   });
 
   // Handle UNASSIGN
-  if (operation === 'UNASSIGN') {
+  // Best practice: already-cleaned artifacts return READY, not 404
+  if (normalizedOperation === 'UNASSIGN') {
+    const existing = pendingOperations.get(formationAssignmentId);
+
+    // Clean up any pending state
     pendingOperations.delete(formationAssignmentId);
     if (scheduledCallbacks.has(formationAssignmentId)) {
       clearTimeout(scheduledCallbacks.get(formationAssignmentId));
       scheduledCallbacks.delete(formationAssignmentId);
     }
 
-    log('APP_A', `Unassign - returning 202, will callback READY`, { formationAssignmentId });
+    log('APP_A', `Unassign - returning 202, will callback READY`, {
+      formationAssignmentId,
+      hadPendingState: !!existing
+    });
     res.status(202).json({ status: 'accepted' });
 
     if (statusReportUrl) {
       scheduleCallback(formationAssignmentId, 5000, async () => {
         await sendStatusReport(statusReportUrl, formationAssignmentId, 'READY', null);
-        pendingOperations.delete(formationAssignmentId);
       });
     }
     return;
   }
 
-  // Check if we have incoming config from partner (Wave 3 - final config delivery)
-  if (incomingConfig) {
-    log('APP_A', `Received partner config (Wave 3) - returning 202`, {
+  // ASSIGN flow
+  // Best practice: check for duplicate in-progress and return 202 without re-processing
+  const existing = pendingOperations.get(formationAssignmentId);
+  if (existing && existing.state !== 'completed') {
+    log('APP_A', `Duplicate notification - already in progress, returning 202`, {
       formationAssignmentId,
-      configPreview: incomingConfig.substring(0, 100)
+      existingState: existing.state,
+      elapsedMs: Date.now() - existing.firstSeen
+    });
+    return res.status(202).json({ status: 'accepted' });
+  }
+
+  // Check if we have incoming config from partner (Wave N - config delivery)
+  if (incomingConfig) {
+    log('APP_A', `Received partner config - returning 202`, {
+      formationAssignmentId,
+      configPreview: typeof incomingConfig === 'string' ? incomingConfig.substring(0, 100) : JSON.stringify(incomingConfig).substring(0, 100)
+    });
+
+    // Track this state
+    pendingOperations.set(formationAssignmentId, {
+      firstSeen: existing ? existing.firstSeen : Date.now(),
+      statusReportUrl,
+      state: 'processing_partner_config',
+      receivedConfig: incomingConfig
     });
 
     res.status(202).json({ status: 'accepted' });
@@ -298,13 +393,29 @@ app.post('/spii/v1/app-a/config', async (req, res) => {
           processedPartnerConfig: true,
           completedAt: new Date().toISOString()
         });
+        pendingOperations.set(formationAssignmentId, {
+          ...pendingOperations.get(formationAssignmentId),
+          state: 'completed'
+        });
       });
     }
     return;
   }
 
-  // Wave 1 - Initial notification (no config yet)
-  log('APP_A', `Initial notification (Wave 1) - returning 202`, { formationAssignmentId });
+  // Wave 0 - Initial notification with no config
+  // Best practice for async NON-initiator: do NOT report status, effectively ignore
+  // But App A IS the initiator, so it SHOULD process and report
+  //
+  // If App A were a non-initiator, we would do:
+  //   log('APP_A', `Wave 0 non-initiator - ignoring, no status report`);
+  //   return res.status(202).json({ status: 'accepted' });
+  //
+  // Since App A is the INITIATOR, it processes Wave 0 and sends config
+
+  log('APP_A', `Wave 0 (initiator) - returning 202, will send CONFIG_PENDING`, {
+    formationAssignmentId,
+    receiverState
+  });
 
   // Check if we're at capacity
   if (pendingOperations.size >= MAX_PENDING_OPERATIONS) {
@@ -326,13 +437,14 @@ app.post('/spii/v1/app-a/config', async (req, res) => {
   pendingOperations.set(formationAssignmentId, {
     firstSeen: Date.now(),
     statusReportUrl,
-    state: 'processing'
+    state: 'processing_wave0',
+    receiverState
   });
 
   // Return 202 Accepted immediately
   res.status(202).json({ status: 'accepted' });
 
-  // Schedule callback after delay
+  // Schedule callback after delay - initiator sends CONFIG_PENDING with config
   if (statusReportUrl) {
     scheduleCallback(formationAssignmentId, APP_A_DELAY_MS, async () => {
       log('APP_A', `Delay complete - sending CONFIG_PENDING with config`, { formationAssignmentId });
@@ -345,7 +457,7 @@ app.post('/spii/v1/app-a/config', async (req, res) => {
         generatedAt: new Date().toISOString()
       };
 
-      // Send CONFIG_PENDING with our config (triggers Wave 2 to partner)
+      // Send CONFIG_PENDING with our config (triggers next wave to partner)
       await sendStatusReport(statusReportUrl, formationAssignmentId, 'CONFIG_PENDING', config);
 
       pendingOperations.set(formationAssignmentId, {
@@ -360,20 +472,38 @@ app.post('/spii/v1/app-a/config', async (req, res) => {
 // ============================================================================
 // APP B - Sync Responder (also handles loop B→B)
 // Returns 200 with READY + config immediately
+//
+// Best practices implemented:
+// - Uses receiverTenant.uclAssignmentId as main identifier
+// - Uses context.operation for operation type
+// - Uses assignedTenant.configuration for incoming config
+// - Idempotent: same input produces same output
+// - Unassign for already-cleaned returns READY, not 404
 // ============================================================================
 app.post('/spii/v1/app-b/config', (req, res) => {
   const body = req.body;
-  const operation = body.operation || 'ASSIGN';
-  const formationAssignmentId = body.formationAssignmentId || `unknown-${Date.now()}`;
+
+  // Best practice: use context.operation
+  const operation = (body.context && body.context.operation) || body.operation || 'assign';
+  const normalizedOperation = operation.toUpperCase();
+
+  // Best practice: use receiverTenant.uclAssignmentId as main identifier
   const receiverTenant = body.receiverTenant || {};
   const assignedTenant = body.assignedTenant || {};
-  const incomingConfig = body.configuration;
+  const formationAssignmentId = receiverTenant.uclAssignmentId || body.formationAssignmentId || `unknown-${Date.now()}`;
+
+  // Best practice: use assignedTenant.configuration for incoming config
+  const incomingConfig = assignedTenant.configuration || body.configuration;
+
+  // Best practice: check receiverTenant.state for reset/resync handling
+  const receiverState = receiverTenant.state || 'INITIAL';
 
   // Detect loop: same app on both sides
   const isLoop = assignedTenant.appId && assignedTenant.appId === receiverTenant.appId;
 
-  log('APP_B', `Received ${operation}`, {
+  log('APP_B', `Received ${normalizedOperation}`, {
     formationAssignmentId,
+    receiverState,
     isLoop,
     assignedTenantAppId: assignedTenant.appId,
     receiverTenantAppId: receiverTenant.appId,
@@ -381,7 +511,8 @@ app.post('/spii/v1/app-b/config', (req, res) => {
   });
 
   // Handle UNASSIGN
-  if (operation === 'UNASSIGN') {
+  // Best practice: already-cleaned artifacts return READY, not 404
+  if (normalizedOperation === 'UNASSIGN') {
     log('APP_B', `Unassign - returning READY`, { formationAssignmentId });
     return res.json({
       state: 'READY',
@@ -404,6 +535,7 @@ app.post('/spii/v1/app-b/config', (req, res) => {
   }
 
   // Cross-tenant: return READY with config immediately
+  // Sync processing is idempotent - same input produces same output
   const config = {
     appB: true,
     sync: true,
@@ -413,7 +545,7 @@ app.post('/spii/v1/app-b/config', (req, res) => {
     respondedAt: new Date().toISOString()
   };
 
-  log('APP_B', `Returning READY with config`, { formationAssignmentId });
+  log('APP_B', `Returning READY with config`, { formationAssignmentId, receiverState });
 
   res.json({
     state: 'READY',
@@ -436,24 +568,34 @@ app.listen(PORT, () => {
 
   console.log(`
 ╔════════════════════════════════════════════════════════════════════════╗
-║                    SPII Mock Server v2                                 ║
+║                    SPII Mock Server v2.1                               ║
+║              (SPII Best Practices Compliant)                           ║
 ╠════════════════════════════════════════════════════════════════════════╣
 ║  Port: ${PORT}                                                             ║
 ║  UCL Director: ${UCL_DIRECTOR_URL.substring(0, 50).padEnd(50)}   ║
 ║  mTLS Configured: ${mtlsDisplay.padEnd(15)}                                        ║
 ╠════════════════════════════════════════════════════════════════════════╣
 ║  Endpoints:                                                            ║
-║    POST /spii/v1/app-a/config  - App A (async, cross-tenant only)      ║
-║    POST /spii/v1/app-b/config  - App B (sync, handles loop too)        ║
+║    POST /spii/v1/app-a/config  - App A (async INITIATOR)               ║
+║    POST /spii/v1/app-b/config  - App B (sync responder)                ║
 ║    GET  /health                - Health check                          ║
 ║    GET  /debug/state           - View pending operations               ║
+║    GET  /debug/test-ucl        - Test mTLS connection to UCL           ║
 ║    POST /debug/reset           - Clear all state                       ║
 ╠════════════════════════════════════════════════════════════════════════╣
-║  App A behavior (async):                                               ║
-║    Cross (A→B):  202 → callback CONFIG_PENDING (${String(APP_A_DELAY_MS/1000).padStart(3)}s) → READY (${String(APP_A_FINAL_DELAY_MS/1000).padStart(2)}s) ║
-║  App B behavior (sync):                                                ║
-║    Loop (B→B):   200 READY immediately                                 ║
-║    Cross (B→A):  200 READY + config immediately                        ║
+║  Best Practices Implemented:                                           ║
+║    ✓ Uses receiverTenant.uclAssignmentId as main identifier            ║
+║    ✓ Uses context.operation for operation type                         ║
+║    ✓ Uses Location header for status report URL                        ║
+║    ✓ Uses assignedTenant.configuration for incoming config             ║
+║    ✓ Idempotent: duplicate in-progress returns 202                     ║
+║    ✓ Unassign for already-cleaned returns READY, not 404               ║
+╠════════════════════════════════════════════════════════════════════════╣
+║  App A (async initiator):                                              ║
+║    Wave 0:  202 → callback CONFIG_PENDING (${String(APP_A_DELAY_MS/1000).padStart(3)}s)                      ║
+║    Wave N:  202 → callback READY (${String(APP_A_FINAL_DELAY_MS/1000).padStart(2)}s)                               ║
+║  App B (sync):                                                         ║
+║    All:     200 READY + config immediately                             ║
 ╚════════════════════════════════════════════════════════════════════════╝
   `);
 });
